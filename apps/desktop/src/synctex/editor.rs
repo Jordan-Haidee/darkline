@@ -331,6 +331,7 @@ pub fn launch(editor: &str, program: &str, template: &[String], file: &Path, lin
     let (program, args) = resolve_command(editor, program, template, file, line, column)?;
     let mut c = Command::new(&program);
     c.args(&args)
+        .env_remove("ELECTRON_RUN_AS_NODE")
         .env(env_name("FILE"), file)
         .env(env_name("LINE"), line.to_string())
         .env(env_name("COLUMN"), column.unwrap_or(0).to_string())
