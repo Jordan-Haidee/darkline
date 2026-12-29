@@ -1,0 +1,28 @@
+name: Windows x64 SyncTeX build
+on:
+  push:
+    branches: [build/synctex-windows-x64]
+    paths: [.github/workflows/synctex-windows.yml]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: db6d13df912f877daff7f940808964fb48421908
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          if ! command -v zstd; then choco install zstandard -y; fi
+          bash scripts/release-windows.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-x64-synctex-db6d13d-unsigned
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
