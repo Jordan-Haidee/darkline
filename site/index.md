@@ -4,6 +4,8 @@ A free, open source (MIT / Apache-2.0) PDF viewer, editor, CLI, and MCP server f
 
 On desktop and web, Highlight, Underline and Strike-through have separate toolbar buttons. Each remembers its own colour for the session.
 
+DRM-free EPUB 2 and EPUB 3 books open read-only through the built-in native EPUB format plugin, with reflowable and fixed-layout pages, text options, search, outline, page themes, conversion to PDF and printing. The plugin can be turned on or off in Settings.
+
 Source on GitHub: https://github.com/anomalyco/darkline
 
 ## Download

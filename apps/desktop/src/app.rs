@@ -693,6 +693,7 @@ fn restored(headless: bool) -> App {
     };
     mark(&app, "init");
     crate::launch::mark("app.state");
+    let state_dir = app.dirs.as_ref().map(|d| d.state().to_path_buf());
     crate::tools::load(&mut app);
     crate::edit::tool_palette::load(&mut app);
     // A normal launch: `boot` read the session and arguments in `main` and is already opening
@@ -713,6 +714,8 @@ fn restored(headless: bool) -> App {
         app.tab_groups = b.tab_groups.clone();
         let default_theme = app.default_page_theme();
         for t in b.tabs.lock().unwrap().drain(..) {
+            let restored = state_dir.as_deref().and_then(|d| crate::session::take_restored_locations(d, &t.path));
+            let second_loc = t.second.as_ref().and_then(|r| r.location.clone());
             let mut tab = Tab::new_themed(t.id, t.path.clone(), default_theme);
             tab.view.fit = t.fit;
             tab.view.restore = t.restore;
@@ -726,8 +729,12 @@ fn restored(headless: bool) -> App {
                 (v.fit, v.restore) = (Fit::parse(&r.fit), Some(r.restore()));
                 tab.second = Some(v);
             }
+            let (first_loc, restored_second) = restored.unwrap_or((None, None));
+            tab.book.restore_location = first_loc;
+            tab.book.restore_second = restored_second.or(second_loc);
             app.tabs.push(tab);
         }
+        crate::session::clear_restored_locations(state_dir.as_deref());
         app.prune_tab_groups();
         app.active = b.active.min(app.tabs.len().saturating_sub(1));
         app.sync_two = b.sync_two;
@@ -776,9 +783,12 @@ fn restored(headless: bool) -> App {
                     (v.fit, v.restore) = (Fit::parse(&r.fit), Some(r.restore()));
                     tab.second = Some(v);
                 }
+                tab.book.restore_location = t.location.clone();
+                tab.book.restore_second = t.second.as_ref().and_then(|r| r.location.clone());
                 let _ = id;
             }
         }
+        crate::session::clear_restored_locations(state_dir.as_deref());
         app.prune_tab_groups();
         app.active = sess.active.min(app.tabs.len().saturating_sub(1));
         app.sync_two = sess.sync_two;
@@ -978,6 +988,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::synctex::poll(s, tx);
     changed |= crate::link_preview::poll(s, now, tx);
     changed |= crate::reading::poll(s, tx);
+    changed |= crate::book_style::poll(s);
     changed |= crate::reading::images::poll(s, tx);
     changed |= crate::media::poll(s, tx);
     // Presentation's rendered pages, its timers and its transitions (src/present.rs).
@@ -1519,7 +1530,7 @@ impl App {
     /// layout): its own document read from disk, so the two are read and edited apart.
     pub fn duplicate_tab(&mut self, id: u64) {
         let Some(t) = self.tabs.iter().find(|t| t.id == id && !t.start) else { return };
-        let mut saved = self.camera(&t.view, &t.path);
+        let mut saved = self.camera(&t.view, &t.path, t.doc.as_ref());
         if let Some((page, offset)) = crate::reading::kept_place(t) {
             (saved.page, saved.page_offset) = (page, offset);
         }
@@ -1660,8 +1671,13 @@ impl App {
                 }
                 let (is_pdf, caps) = (doc.is_pdf(), doc.capabilities());
                 tab.doc = Some(doc);
-                // A document left in reading mode reopens in it (reading::poll, once it's shown).
-                tab.reading.resume = !tab.reading.on && self.reading_docs.contains(&tab.path);
+                if caps.is_reflowable() {
+                    // Reflowable books use the book text options, not PDF Reading mode.
+                    tab.reading = Default::default();
+                } else {
+                    // A document left in reading mode reopens in it (reading::poll, once it's shown).
+                    tab.reading.resume = !tab.reading.on && self.reading_docs.contains(&tab.path);
+                }
                 if is_pdf {
                     crate::repair::check(tab);
                 }
@@ -1682,6 +1698,7 @@ impl App {
                 }
             }
         }
+        crate::book_style::on_opened(self, id);
         crate::edit::sync_panel(self);
         if self.tabs.iter().find(|t| t.id == id).and_then(|t| t.doc.as_ref()).is_some_and(|d| d.capabilities().contains(reader_core::FormatCapabilities::SYNCTEX)) {
             crate::synctex::on_doc_opened(self, id);
@@ -2062,9 +2079,18 @@ impl App {
         }
     }
 
-    /// A view's camera: where it is, its zoom, fit and layout.
-    fn camera(&self, v: &crate::tab::View, path: &std::path::Path) -> SavedTab {
+    /// A view's camera: where it is, its zoom, fit and layout, and its flow place for a
+    /// reflowable book.
+    fn camera(&self, v: &crate::tab::View, path: &std::path::Path, doc: Option<&Document>) -> SavedTab {
         let viewport = if v.viewport[0] > 0.0 { v.viewport } else { self.viewport };
+        let location = doc.filter(|d| d.capabilities().is_reflowable()).and_then(|d| {
+            if v.layout.is_empty() || v.layout.zoom <= 0.0 {
+                return None;
+            }
+            let p = v.layout.page_at(v.scroll[1] + GAP).min(v.layout.len() - 1);
+            let top = ((v.scroll[1] - v.layout.tops[p]) / v.layout.zoom).clamp(0.0, v.layout.sizes[p].h.max(0.0));
+            Some(d.anchor_at(p, Some(top)))
+        });
         let (page, page_offset) = if v.layout.arrange.grid() {
             (v.current_page(viewport), 0.0)
         } else if !v.layout.is_empty() {
@@ -2087,7 +2113,7 @@ impl App {
             (0, Some(r)) => r.per_row_locked,
             _ => v.per_row_locked,
         };
-        SavedTab { path: path.to_path_buf(), page, page_offset, location: None, zoom, fit: fit.as_str().into(), per_row, per_row_locked, cover, r2l, group: None, second: None }
+        SavedTab { path: path.to_path_buf(), page, page_offset, location, zoom, fit: fit.as_str().into(), per_row, per_row_locked, cover, r2l, group: None, second: None }
     }
 
     fn saved_sidebar_w(&self) -> Option<f32> {
@@ -2110,7 +2136,8 @@ impl App {
         let active = self.tabs.iter().take(self.active).filter(|t| reopen && !t.edit.untitled && !t.start).count();
         let tabs: Vec<SavedTab> = kept()
             .map(|t| {
-                let mut saved = SavedTab { group: t.group, second: t.second.as_ref().map(|v| Box::new(self.camera(v, &t.path))), ..self.camera(&t.view, &t.path) };
+                let doc = t.doc.as_ref();
+                let mut saved = SavedTab { group: t.group, second: t.second.as_ref().map(|v| Box::new(self.camera(v, &t.path, doc))), ..self.camera(&t.view, &t.path, doc) };
                 if let Some((page, offset)) = crate::reading::kept_place(t) {
                     (saved.page, saved.page_offset) = (page, offset);
                 }
@@ -2268,6 +2295,7 @@ impl App {
         let preview_dismissed = crate::link_preview::dismiss(self);
         let (viewport, scale) = (self.viewport, self.scale);
         let Some(tab) = self.tab_mut() else { return preview_dismissed };
+        tab.book.clear_anchors();
         tab.view.show_bars();
         let changed = tiles::vis_key(&tab.view, viewport, scale) != tab.view.vis;
         // Split and synced: the other pane follows.
@@ -2443,6 +2471,7 @@ impl App {
         }
         let (viewport, scale) = (self.viewport, self.scale);
         if let Some(tab) = self.tab_mut() {
+            tab.book.clear_anchors();
             tab.view.go_to(page, top, viewport, scale);
         }
         crate::edit::bookmarks::clear_selection(self);
